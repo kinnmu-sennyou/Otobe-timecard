@@ -155,6 +155,212 @@ const showAllSheetsButton = document.getElementById("showAllSheetsButton");
 const scrollToTopButton = document.getElementById("scrollToTopButton");
 const scrollToBottomButton = document.getElementById("scrollToBottomButton");
 
+// ===== 通常打刻・永続キュー連携 V3 (2026-11-26) =====
+// このブロック全体を現在の app.js の単独行 init(); の直前へ追加する。
+// 既存関数・HTML・CSS・ENDPOINT_URLは変更しない。
+(function installOtobeQueueUi() {
+  "use strict";
+  const basePost = postToScript;
+  const baseConfirm = confirmPunchBeforeSending;
+  const basePunch = punchNow;
+  const baseCorrection = punchBySpecifiedDateTime;
+  const baseDelete = deletePunchBySpecifiedDate;
+  const baseBatch = saveAkugyoPunchStatusEdits;
+  let currentPreflight = null;
+  let currentPunch = null;
+  let capable = false;
+  let checkingGuard = false;
+  const shownFailures = new Set();
+  let activeDialog = null;
+  let pendingDialogs = [];
+
+  function requestId() {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") return window.crypto.randomUUID();
+    if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+      return Array.from(window.crypto.getRandomValues(new Uint8Array(24)), b=>b.toString(16).padStart(2,"0")).join("");
+    }
+    throw new Error("安全な打刻受付IDを作成できません。ブラウザを更新してください。");
+  }
+  function currentEmployeeIs(no) {
+    return selectedEmployee && String(selectedEmployee.no) === String(no) && String(getDefaultEmployeeNo()) === String(no);
+  }
+  function makeText(tag,text,style) {
+    const el=document.createElement(tag);
+    el.textContent=String(text);
+    Object.assign(el.style,{textAlign:"center",margin:"0",overflowWrap:"anywhere"},style||{});
+    return el;
+  }
+  function enqueueDialog(title,lines,details,employeeNo) {
+    const key=title+":"+employeeNo;
+    if ((activeDialog && activeDialog.key===key)||pendingDialogs.some(x=>x.key===key)) return;
+    pendingDialogs.push({title,lines,details,employeeNo,key});
+    showNextDialog();
+  }
+  function showNextDialog() {
+    if(activeDialog) return;
+    const item=pendingDialogs.shift();
+    if(!item) return;
+    if(!currentEmployeeIs(item.employeeNo)) {showNextDialog();return;}
+    activeDialog=item;
+    const previousFocus=document.activeElement;
+    const box=document.createElement("dialog");
+    box.id="otobeQueueNoticeDialog";
+    box.setAttribute("aria-labelledby","otobeQueueNoticeTitle");
+    Object.assign(box.style,{
+      boxSizing:"border-box",width:"min(92vw, 460px)",maxWidth:"92vw",maxHeight:"88vh",overflowY:"auto",
+      padding:"24px 20px",border:"1px solid #f0cbd5",borderRadius:"18px",background:"#fff",
+      color:"#333",boxShadow:"0 14px 50px rgba(0,0,0,.23)",fontFamily:"inherit",textAlign:"center",margin:"auto"
+    });
+    const title=makeText("h2",item.title,{fontSize:"20px",fontWeight:"700",color:"#8a3f59",marginBottom:"18px"});
+    title.id="otobeQueueNoticeTitle";
+    box.appendChild(title);
+    for(const line of item.lines) box.appendChild(makeText("p",line,{fontSize:"15px",lineHeight:"1.75",marginBottom:"10px",whiteSpace:"pre-line"}));
+    if(item.details && item.details.length) {
+      box.appendChild(makeText("p","正常に反映できなかった打刻内容",{fontWeight:"700",fontSize:"15px",margin:"18px 0 10px"}));
+      for(const detail of item.details) {
+        const block=document.createElement("div");
+        Object.assign(block.style,{padding:"12px 8px",margin:"0 0 10px",border:"1px solid #ead9df",borderRadius:"12px",background:"#fff8fa",textAlign:"center"});
+        const date=String(detail.date||"").replace(/^(\d{4})-(\d{2})-(\d{2})$/,"$1年$2月$3日");
+        block.appendChild(makeText("p",date,{fontSize:"15px",fontWeight:"700",marginBottom:"5px"}));
+        block.appendChild(makeText("p",`打刻種類：${detail.action||""}`,{fontSize:"15px",fontWeight:"700",marginBottom:"5px"}));
+        if(!["有給","出張"].includes(detail.action)) {
+          block.appendChild(makeText("p",`打刻時刻（補正用）：${detail.time||""}`,{fontSize:"14px",marginBottom:"4px"}));
+          if(detail.clickedTime && detail.clickedTime!==detail.time) block.appendChild(makeText("p",`ボタン押下時刻：${detail.clickedTime}`,{fontSize:"13px",marginBottom:"4px"}));
+          block.appendChild(makeText("p",`休憩時間：${detail.breakMinutes}分`,{fontSize:"14px",marginBottom:"4px"}));
+        }
+        block.appendChild(makeText("p",`週40時間超：${detail.week40Over === "" || detail.week40Over == null ? "指定なし" : detail.week40Over}`,{fontSize:"14px"}));
+        box.appendChild(block);
+      }
+    }
+    const close=makeText("button","閉じる",{display:"block",margin:"18px auto 0",minWidth:"140px",width:"auto",padding:"10px 20px",border:"1px solid #e4bdc9",borderRadius:"10px",background:"#fff0f4",color:"#8a3f59",fontWeight:"700",fontSize:"15px",cursor:"pointer",textAlign:"center"});
+    close.type="button";
+    // 既存の選択制限に巻き込まれないよう、通知の閉じるだけは常に操作できる。
+    close.setAttribute("data-otobe-queue-close","true");
+    box.appendChild(close);
+    document.body.appendChild(box);
+    let fallback=null;
+    function finish() {
+      if(!activeDialog || activeDialog!==item) return;
+      activeDialog=null;
+      try{if(box.open && typeof box.close==="function")box.close();}catch(e){}
+      box.remove();
+      if(fallback)fallback.remove();
+      if(previousFocus && previousFocus.isConnected && typeof previousFocus.focus==="function") previousFocus.focus();
+      showNextDialog();
+    }
+    close.addEventListener("click",finish);
+    box.addEventListener("cancel",event=>{event.preventDefault();finish();});
+    try {
+      if(typeof box.showModal!=="function")throw new Error("dialog not supported");
+      box.showModal();
+    }catch(error){
+      fallback=document.createElement("div");
+      Object.assign(fallback.style,{position:"fixed",inset:"0",zIndex:"2147483647",display:"flex",alignItems:"center",justifyContent:"center",background:"rgba(0,0,0,.4)",padding:"12px"});
+      document.body.appendChild(fallback);
+      fallback.appendChild(box);
+      box.setAttribute("open","");
+      Object.assign(box.style,{position:"relative",display:"block"});
+    }
+    close.focus();
+  }
+  function showBlocked(no) {
+    enqueueDialog("打刻処理中",[
+      "現在、打刻内容を勤務表に反映しています。",
+      "処理が完了するまで修正打刻はご利用いただけません。",
+      "しばらくしてから再度お試しください。"
+    ],[],no);
+  }
+  function showFailures(no,failures) {
+    if(!currentEmployeeIs(no)||!Array.isArray(failures))return;
+    const fresh=failures.filter(item=>item && item.id && !shownFailures.has(item.id));
+    if(!fresh.length)return;
+    fresh.forEach(item=>shownFailures.add(item.id));
+    const yesterday=getYesterdayDateKey();
+    const message=fresh.every(item=>item.date===yesterday)
+      ? "前日の打刻処理が正常にできませんでした。申し訳ございませんが修正打刻による手動補正をお願い致します。"
+      : "過去の打刻処理が正常にできませんでした。申し訳ございませんが修正打刻による手動補正をお願い致します。";
+    enqueueDialog("打刻処理エラー",[message],fresh,no);
+  }
+
+  // 既存の打刻前警告をそのまま使用する。通常打刻だけ同じ受付ID・押下時刻を渡す。
+  confirmPunchBeforeSending = async function(payload) {
+    if(!payload || payload.mode!=="punch") return baseConfirm.apply(this,arguments);
+    if(!payload.queueRequestId) payload.queueRequestId=requestId();
+    const previous=currentPreflight;
+    currentPreflight=payload;
+    try{return await baseConfirm.apply(this,arguments);}
+    finally{currentPreflight=previous;}
+  };
+
+  postToScript = async function(payload,options) {
+    let outgoing=payload;
+    if(payload && payload.mode==="punchPreflight" && payload.targetMode==="punch" && currentPreflight) {
+      outgoing=Object.assign({},payload,{queueRequestId:currentPreflight.queueRequestId,timestamp:currentPreflight.timestamp});
+    }
+    if(payload && payload.mode==="punch" && !payload.queueRequestId) {
+      outgoing=Object.assign({},payload,{queueRequestId:requestId()});
+    }
+    const result=await basePost.call(this,outgoing,options);
+    if(result && Array.isArray(result.queueFailures)) capable=true;
+    if(result && result.queueAccepted) {
+      capable=true;
+      if(currentPunch && outgoing && outgoing.mode==="punch") currentPunch.receipt=result;
+    }
+    if(result && result.queueBlocked && outgoing) {
+      capable=true;
+      showBlocked(outgoing.employeeNo);
+    }
+    if(outgoing && outgoing.mode==="yesterdayAlert" && result && result.ok) {
+      showFailures(outgoing.employeeNo,result.queueFailures);
+    }
+    return result;
+  };
+
+  // 一時保存が確定した時だけ既存の成功欄の文字を「打刻完了」にする。新しい画面は増やさない。
+  punchNow=async function(triggerButton,action){
+    if(isSending) return basePunch.apply(this,arguments);
+    const context={receipt:null,name:selectedEmployee?selectedEmployee.name:"",action:ACTIONS.includes(action)?action:selectedAction};
+    currentPunch=context;
+    try{return await basePunch.apply(this,arguments);}
+    finally{
+      if(currentPunch===context) currentPunch=null;
+      if(context.receipt && context.receipt.ok && context.receipt.queued){
+        showMessage(`${context.name}：${context.action}の打刻が完了しました。`,"ok");
+        setUpdateStatus(`打刻完了：${context.name}：${context.action}`,"ok");
+        if(todayStatus)todayStatus.textContent=`${context.name}：${context.action}の打刻が完了しました。`;
+      }
+    }
+  };
+
+  // サーバーが対応済みの場合だけ、修正・削除の操作前に処理中か確認する。
+  // ここで通過しても実際の書込直前にGASがもう一度判定するため、別端末との競合を防げる。
+  async function canBeginRepair(employee) {
+    if(!capable || !employee || isRestrictedSelection() || isSending) return true;
+    if(checkingGuard)return false;
+    checkingGuard=true;
+    try{
+      const result=await basePost({mode:"queueGuard",employeeNo:employee.no,name:employee.name,sheetName:employee.sheetName,appVersion:APP_VERSION});
+      if(result && result.queueBlocked){showBlocked(employee.no);return false;}
+      // 旧版への切り戻し・通信不調の場合は既存の操作に戻し、書込時のサーバー判定を優先。
+      return true;
+    }catch(error){return true;}
+    finally{checkingGuard=false;}
+  }
+  punchBySpecifiedDateTime=async function(){
+    if(!await canBeginRepair(selectedEmployee))return;
+    return baseCorrection.apply(this,arguments);
+  };
+  deletePunchBySpecifiedDate=async function(){
+    if(!await canBeginRepair(selectedEmployee))return;
+    return baseDelete.apply(this,arguments);
+  };
+  saveAkugyoPunchStatusEdits=async function(){
+    if(!await canBeginRepair(getDefaultEmployeeForAkugyoMode()))return;
+    return baseBatch.apply(this,arguments);
+  };
+})();
+// ===== 通常打刻・永続キュー連携ここまで =====
+
 init();
 
 async function init() {
